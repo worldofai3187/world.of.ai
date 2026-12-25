@@ -13,12 +13,17 @@
  *   GEMINI_SERVER_KEY                — the shared server key (required)
  *
  * Safety model:
- *   - IP-keyed in-memory rate limit, 10 chats per IP per UTC day.
+ *   - Durable IP-keyed rate limit, 10 chats per IP per UTC day, counted in
+ *     `steward_trial_hits` through the SECURITY DEFINER `steward_hit()` RPC
+ *     (migration 20261225120000). The count survives cold starts and server
+ *     restarts, so one visitor cannot drain the shared key by refreshing.
+ *   - In-memory Map kept only as a degraded fallback if the DB is unreachable.
  *   - History is client-sent, capped and sanitized server-side.
  *   - The system prompt states the trial phase honestly: no tools, no search.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
+import { createHmac } from 'crypto';
 import { callGemini, type GeminiTurn } from '@/lib/gemini';
 
 export const runtime = 'nodejs';
@@ -28,8 +33,9 @@ const MAX_MESSAGE_CHARS = 2000;
 const MAX_HISTORY_TURNS = 20;
 const DAILY_LIMIT = parseInt(process.env.STEWARD_DAILY_LIMIT || '10', 10); // chats per IP per UTC day, env-overridable
 
-// In-memory IP rate limit. Holds per server instance; a restart resets it,
-// which is the accepted trade for a stateless public endpoint with no auth.
+// Degraded fallback only. The real counter is the steward_hit() RPC below.
+// This Map is used when Supabase is unreachable so the trial door does not die
+// open; it is per-instance, which is exactly why it is not the primary guard.
 const ipHits = new Map<string, { day: string; count: number }>();
 
 function ipDay(): string {
@@ -64,9 +70,57 @@ export async function POST(req: NextRequest) {
   }
 }
 
+// Prefer the headers the hosting proxy sets itself; a client can prepend
+// arbitrary values to x-forwarded-for, so the *last* entry is the one our own
+// proxy appended, not the first.
 function clientIp(req: NextRequest): string {
+  const platform =
+    req.headers.get('x-nf-client-connection-ip') ||
+    req.headers.get('cf-connecting-ip') ||
+    req.headers.get('x-real-ip');
+  if (platform && platform.trim()) return platform.trim();
   const fwd = req.headers.get('x-forwarded-for') || '';
-  return fwd.split(',')[0].trim() || 'unknown';
+  const parts = fwd.split(',').map((p) => p.trim()).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : 'unknown';
+}
+
+// Salted hash: the stored key is not an IP and not a rainbow-table lookup.
+const IP_SALT = process.env.STEWARD_IP_SALT || 'woa-steward-trial-v1';
+
+function hashIp(ip: string): string {
+  return createHmac('sha256', IP_SALT).update(ip).digest('hex');
+}
+
+const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
+const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
+
+/**
+ * Durable per-IP counter. Returns null when the DB cannot answer, and the
+ * caller falls back to the in-memory Map.
+ */
+async function durableHit(ipHash: string, day: string) {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return null;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/steward_hit`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ p_ip_hash: ipHash, p_day: day, p_limit: DAILY_LIMIT }),
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      console.error('[api/steward-chat] steward_hit rpc failed:', res.status);
+      return null;
+    }
+    const data = (await res.json()) as { allowed?: boolean; hits?: number };
+    return { ok: data.allowed === true, hits: data.hits ?? 0 };
+  } catch (e: any) {
+    console.error('[api/steward-chat] steward_hit rpc error:', e?.message || e);
+    return null;
+  }
 }
 
 async function handle(req: NextRequest) {
@@ -87,7 +141,9 @@ async function handle(req: NextRequest) {
   }
 
   const ip = clientIp(req);
-  if (!checkIp(ip).ok) {
+  const durable = await durableHit(hashIp(ip), ipDay());
+  const gate = durable ?? checkIp(ip);
+  if (!gate.ok) {
     return NextResponse.json(
       {
         error: 'trial_limit_reached',
