@@ -72,3 +72,40 @@ Dari dua itu aku bisa bilang masalahnya key, model, RLS, atau env. Aku nggak neb
 - Condition (RPM/TPM/RPD) → otomatis punya angka begitu `api_usage` terisi.
 
 Satu hal dulu. Satu.
+
+---
+
+# 2026-12-26 — satu langkah sebelum orang asing boleh nyoba
+
+Bagian di atas itu runbook lama (phase 1: satu panggilan Gemini). Yang berlaku sekarang
+buat "tester pertama" cuma satu file migrasi. Ini yang terakhir antara WOA dan orang
+asing yang belum punya akun.
+
+**Di Supabase → SQL Editor, jalankan satu file ini:**
+```
+supabase/migrations/20261225120000_phase1_steward_trial_counter.sql
+```
+
+Aku sudah jalankan file itu di Postgres sungguhan (bukan cuma dibaca), hasilnya:
+- migrasi masuk tanpa error, dan aman dijalankan dua kali (idempotent)
+- hitungan per-IP jalan: panggilan ke-1 sampai ke-10 `allowed: true`, ke-11 `false`
+- IP lain dapat hitungan sendiri, hash ngawur ditolak tanpa menambah hitungan
+- `anon` **tidak bisa** select/insert tabelnya (permission denied), tapi bisa memanggil
+  fungsinya. Itu memang desainnya: pintu trial tanpa akun, tapi tabelnya tertutup.
+- RLS nyala, tanpa policy. Fungsi `steward_trial_prune` cuma bisa dipanggil owner.
+
+**Cek setelah dijalankan (dua baris di SQL Editor):**
+```sql
+select steward_hit('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '2026-12-26', 10);
+-- harus balas {"allowed": true, "hits": 1}
+select relrowsecurity from pg_class where relname = 'steward_trial_hits';
+-- harus true
+```
+Kalau dua-duanya sesuai, migrasi beres. Nggak perlu ada yang lain.
+
+**Opsional (bukan blocker):** set env `STEWARD_IP_SALT` ke string acak di hosting.
+Tanpa itu, hash IP pakai salt default yang ada di repo. Tabelnya nggak bisa dibaca
+`anon`, jadi risikonya kecil. Tapi kalau kita mau jujur soal privasi, salt sendiri
+lebih benar.
+
+**Kalau gagal, kirim ke aku:** baris error persis dari SQL Editor. Aku nggak nebak.
